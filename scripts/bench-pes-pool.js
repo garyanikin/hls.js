@@ -101,7 +101,7 @@ async function main() {
       );
     }
     const byteReduction = 1 - total.pooledBytes / total.baseBytes;
-    console.log('totals (3 workloads)');
+    console.log(`totals (${workloads.length} workloads)`);
     console.log(
       `  pooled:   ${fmtInt(total.pooledAllocs)} allocs, ${fmtBytes(
         total.pooledBytes,

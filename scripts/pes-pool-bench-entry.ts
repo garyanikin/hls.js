@@ -43,7 +43,11 @@ export interface WorkloadStats {
 
 export interface Workload {
   name: string;
-  mode: 'llhls' | 'vod' | 'keyframes';
+  // 'single': one demuxer instance for all chunks (the production flow for
+  // LL-HLS parts and contiguous VOD segments — the transmuxer keeps one
+  // demuxer per track). 'fresh': a new demuxer per chunk (VOD with a
+  // discontinuity per segment, which resets the demuxer's state and pools).
+  mode: 'single' | 'fresh';
   chunks: Uint8Array[];
   pesPayloadBytes: number;
 }
@@ -139,18 +143,22 @@ function buildLlhlsParts(): Workload {
   }
   return {
     name: 'llhls-parts',
-    mode: 'llhls',
+    mode: 'single',
     chunks,
     pesPayloadBytes: payloadBytes,
   };
 }
 
 /**
- * VOD path: a fresh demuxer per 6 s segment — PAT/PMT plus 180 video frames
- * (~8 KB each) and 264 AAC frames, demuxed with flush=true in one call.
- * Nothing survives between segments, so the pool can only add overhead here.
+ * VOD segments: 20 × 6 s — PAT/PMT plus 180 video frames (~8 KB each) and
+ * 264 AAC frames per segment, demuxed with flush=true in one call. Emits two
+ * workloads over the same chunks: the production flow (one demuxer instance
+ * survives across contiguous segments — the transmuxer creates the demuxer
+ * once per track and resets it only on discontinuity/track switch/init
+ * segment change) and a discontinuity bound (a fresh demuxer per segment,
+ * which is what a per-segment reset degenerates to).
  */
-function buildVodSegment(): Workload {
+function buildVodSegments(): Workload[] {
   const SEGMENT_COUNT = 20;
   const FRAMES_PER_SEGMENT = 180;
   const AUDIO_PER_SEGMENT = 264;
@@ -189,12 +197,20 @@ function buildVodSegment(): Workload {
     }
     chunks.push(concat(...pieces));
   }
-  return {
-    name: 'vod-segment',
-    mode: 'vod',
-    chunks,
-    pesPayloadBytes: payloadBytes,
-  };
+  return [
+    {
+      name: 'vod-single-demuxer',
+      mode: 'single',
+      chunks,
+      pesPayloadBytes: payloadBytes,
+    },
+    {
+      name: 'vod-fresh-demuxer',
+      mode: 'fresh',
+      chunks,
+      pesPayloadBytes: payloadBytes,
+    },
+  ];
 }
 
 /**
@@ -245,14 +261,14 @@ function buildKeyframeParts(): Workload {
   }
   return {
     name: 'keyframe-parts',
-    mode: 'keyframes',
+    mode: 'single',
     chunks,
     pesPayloadBytes: payloadBytes,
   };
 }
 
 export function prepareWorkloads(): Workload[] {
-  return [buildLlhlsParts(), buildVodSegment(), buildKeyframeParts()];
+  return [buildLlhlsParts(), ...buildVodSegments(), buildKeyframeParts()];
 }
 
 // ---------------------------------------------------------------------------
@@ -309,13 +325,7 @@ function countAllocations<T>(fn: () => T): { result: T; counts: Counts } {
 function runWorkload(workload: Workload, usePool: boolean): WorkloadStats {
   const { result: elapsedNs, counts } = countAllocations(() => {
     const start = process.hrtime.bigint();
-    if (workload.mode === 'vod') {
-      for (let i = 0; i < workload.chunks.length; i++) {
-        const demuxer = makeDemuxer(usePool);
-        demuxDirect(demuxer, workload.chunks[i]);
-        demuxer.destroy();
-      }
-    } else {
+    if (workload.mode === 'single') {
       const demuxer = makeDemuxer(usePool);
       for (let i = 0; i < workload.chunks.length; i++) {
         demuxDirect(demuxer, workload.chunks[i]);
@@ -325,6 +335,12 @@ function runWorkload(workload: Workload, usePool: boolean): WorkloadStats {
         (demuxer as any)._audioTrack.samples = [];
       }
       demuxer.destroy();
+    } else {
+      for (let i = 0; i < workload.chunks.length; i++) {
+        const demuxer = makeDemuxer(usePool);
+        demuxDirect(demuxer, workload.chunks[i]);
+        demuxer.destroy();
+      }
     }
     return Number(process.hrtime.bigint() - start);
   });
