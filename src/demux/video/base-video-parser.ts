@@ -15,12 +15,17 @@ const NAL_UNIT_TYPE_PENDING = -1;
 
 abstract class BaseVideoParser {
   protected VideoSample: ParsedVideoSample | null = null;
+  // Number of leading pending-sample units that already own copies of their
+  // bytes (detached in an earlier pass). Units are only ever appended, so the
+  // count stays exact: new units land past it, and a new sample resets it.
+  private detachedUnitCount: number = 0;
 
   protected createVideoSample(
     key: boolean,
     pts: number | undefined,
     dts: number | undefined,
   ): ParsedVideoSample {
+    this.detachedUnitCount = 0;
     return {
       key,
       frame: false,
@@ -72,15 +77,17 @@ abstract class BaseVideoParser {
 
   /**
    * Copies the pending sample's units so they no longer alias a reusable
-   * PES scratch buffer.
+   * PES scratch buffer. Units detached by an earlier pass already own their
+   * bytes and are skipped.
    */
   public detachPendingSample(): void {
     const sample = this.VideoSample;
     if (sample) {
       const units = sample.units;
-      for (let i = 0; i < units.length; i++) {
+      for (let i = this.detachedUnitCount; i < units.length; i++) {
         units[i].data = units[i].data.slice();
       }
+      this.detachedUnitCount = units.length;
     }
   }
 

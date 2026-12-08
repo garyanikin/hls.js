@@ -24,6 +24,7 @@ export default class PesBufferPool {
   private freeBytes: number = 0;
   private busyBytes: number = 0;
   private reusable: boolean = false;
+  private handedOutTracked: boolean = false;
   // Test-only: fill recycled buffers with 0xFF so any read that outlived the
   // recycle fails loudly instead of passing on stale-but-correct bytes.
   private readonly poisonRecycled: boolean;
@@ -38,6 +39,7 @@ export default class PesBufferPool {
    * `track.samples` is empty; `canRecycle` carries that gate.
    */
   public beginPass(canRecycle: boolean): void {
+    this.handedOutTracked = false;
     if (!canRecycle) {
       this.reusable = false;
       return;
@@ -65,6 +67,15 @@ export default class PesBufferPool {
   }
 
   /**
+   * True when this pass handed out a tracked buffer (a recycled one or a
+   * freshly allocated one that will be recycled next pass). Untracked
+   * overflow allocations are never recycled, so views into them are safe.
+   */
+  public get handedOutTrackedBuffer(): boolean {
+    return this.handedOutTracked;
+  }
+
+  /**
    * Hands out the smallest pooled buffer that fits `size`. On a miss the new
    * buffer is tracked (and so recyclable) only when the pool can admit it
    * within the byte budget across free plus busy and the count cap. Small
@@ -87,6 +98,7 @@ export default class PesBufferPool {
       }
     }
     if (best !== -1) {
+      this.handedOutTracked = true;
       const buf = free[best];
       free.splice(best, 1);
       this.freeBytes -= buf.byteLength;
@@ -97,6 +109,7 @@ export default class PesBufferPool {
     const budgetLeft = MAX_PES_POOL_BYTES - this.busyBytes;
     const countLeft = MAX_PES_POOL_SIZE - 1 - this.busy.length;
     if (size <= budgetLeft && countLeft >= 0) {
+      this.handedOutTracked = true;
       this.trimFree(budgetLeft - size, countLeft);
       const buf = new Uint8Array(size);
       this.busy.push(buf);
@@ -140,5 +153,6 @@ export default class PesBufferPool {
     this.freeBytes = 0;
     this.busyBytes = 0;
     this.reusable = false;
+    this.handedOutTracked = false;
   }
 }

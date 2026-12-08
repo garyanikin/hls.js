@@ -252,7 +252,14 @@ class TSDemuxer implements Demuxer {
    * needs no detach.
    */
   private detachRetainedViews() {
-    this.videoParser?.detachPendingSample();
+    // The pending video sample can only alias a buffer the pool will recycle
+    // when this pass was handed a tracked one (recycled or freshly
+    // admitted). Otherwise its units own their bytes — fresh untracked
+    // allocations, or copies made by an earlier pass's detach — and the
+    // per-part copy is pure overhead.
+    if (this.videoPesPool.handedOutTrackedBuffer) {
+      this.videoParser?.detachPendingSample();
+    }
   }
 
   public demux(
