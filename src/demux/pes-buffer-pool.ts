@@ -2,15 +2,19 @@
  * Bounded pool of reusable PES scratch buffers.
  *
  * `parsePES` needs a contiguous `Uint8Array` for every reassembled PES
- * payload; without the pool that is one allocation per PES. Buffers return to
- * the pool only when `beginPass` is told every view into them is gone:
- * samples view into pooled buffers until the remuxer consumes them (it clears
- * `track.samples`), and views kept across passes must be copied off the pool
- * first (see `TSDemuxer.detachRetainedViews`).
+ * payload; without the pool that is one allocation per PES. A buffer is only
+ * handed out again once every view into it is gone. `track.samples` views
+ * are covered by the `canRecycle` gate: the remuxer replaces `track.samples`
+ * with a new empty array when it consumes them and leaves it intact when it
+ * skips remuxing, so the gate opens exactly when the samples were consumed.
+ * Views that outlive a pass without sitting in `track.samples` (the pending
+ * video sample) are copied off the pool first (see
+ * `TSDemuxer.detachRetainedViews`).
  */
 
-// At most one pass worth of PES buffers per track; LL-HLS parts stay
-// well under this.
+// Count cap on the buffers the pool tracks. A pass that needs more gets
+// plain untracked allocations for the excess; LL-HLS parts stay well under
+// the cap.
 const MAX_PES_POOL_SIZE = 128;
 // Byte cap on top: huge PES payloads (e.g. 4K) could otherwise keep
 // hundreds of megabytes pooled. The cap covers free plus busy buffers and is
@@ -54,7 +58,7 @@ export default class PesBufferPool {
     }
     this.freeBytes += this.busyBytes;
     this.busyBytes = 0;
-    this.busy = [];
+    this.busy.length = 0;
     // The byte budget already held across free plus busy, so this only
     // fires when the free list grew for some other reason; keep it as a
     // defensive invariant.
