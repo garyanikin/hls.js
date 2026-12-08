@@ -239,15 +239,14 @@ class TSDemuxer implements Demuxer {
   }
 
   /**
-   * Copies the views that can outlive the current pass (pending video sample,
-   * overflowing AAC frame) off the pooled buffers before they are recycled.
+   * Copies the views that can outlive the current pass off the pooled buffers
+   * before they are recycled. The pending video sample is the only retained
+   * view that aliases the pool: ADTS.appendFrame copies partial frames into a
+   * freshly allocated unit, so the AAC overflow frame owns its bytes and
+   * needs no detach.
    */
   private detachRetainedViews() {
     this.videoParser?.detachPendingSample();
-    const aacOverFlow = this.aacOverFlow;
-    if (aacOverFlow) {
-      aacOverFlow.sample.unit = aacOverFlow.sample.unit.slice();
-    }
   }
 
   public demux(
