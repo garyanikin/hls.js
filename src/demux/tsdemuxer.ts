@@ -12,6 +12,7 @@
 import * as AC3 from './audio/ac3-demuxer';
 import * as ADTS from './audio/adts';
 import * as MpegAudio from './audio/mpegaudio';
+import PesBufferPool from './pes-buffer-pool';
 import SampleAesDecrypter from './sample-aes';
 import AvcVideoParser from './video/avc-video-parser';
 import HevcVideoParser from './video/hevc-video-parser';
@@ -50,19 +51,6 @@ export type PES = ParsedTimestamp & {
   len: number;
 };
 
-export type PesScratch = {
-  free: Uint8Array[];
-  busy: Uint8Array[];
-  reusable: boolean;
-};
-
-// At most one pass worth of PES buffers per track; LL-HLS parts stay
-// well under this.
-const MAX_PES_POOL_SIZE = 128;
-// Byte cap on top: huge PES payloads (e.g. 4K) could otherwise keep
-// hundreds of megabytes pooled.
-const MAX_PES_POOL_BYTES = 4 * 1024 * 1024;
-
 export type ParsedVideoSample = ParsedTimestamp &
   Omit<VideoSample, 'pts' | 'dts'>;
 
@@ -87,9 +75,9 @@ class TSDemuxer implements Demuxer {
   private _klvPid: number = -1;
   private aacOverFlow: AudioFrame | null = null;
   private remainderData: Uint8Array | null = null;
-  private videoPesScratch: PesScratch = { free: [], busy: [], reusable: false };
-  private audioPesScratch: PesScratch = { free: [], busy: [], reusable: false };
-  private id3PesScratch: PesScratch = { free: [], busy: [], reusable: false };
+  private videoPesPool: PesBufferPool = new PesBufferPool();
+  private audioPesPool: PesBufferPool = new PesBufferPool();
+  private id3PesPool: PesBufferPool = new PesBufferPool();
   private videoParser: BaseVideoParser | null;
   private videoIntegrityChecker: PacketsIntegrityChecker | null = null;
 
@@ -251,49 +239,6 @@ class TSDemuxer implements Demuxer {
   }
 
   /**
-   * Opens the pool for reuse at the start of a pass, or shuts it down while
-   * the track still holds samples. Samples view into pooled buffers until the
-   * remuxer consumes them (it clears `track.samples`), so recycling is safe
-   * only when that list is empty. Views kept across passes are handled by
-   * `detachRetainedViews`.
-   */
-  private openPesScratch(scratch: PesScratch, reusable: boolean) {
-    if (reusable) {
-      for (let i = 0; i < scratch.busy.length; i++) {
-        scratch.free.push(scratch.busy[i]);
-      }
-      scratch.busy = [];
-      // Both caps apply at any pool size: the byte budget must hold even when
-      // the count cap has not been hit (e.g. a few multi-megabyte 4K PES
-      // buffers).
-      let bytes = 0;
-      for (let i = 0; i < scratch.free.length; i++) {
-        bytes += scratch.free[i].byteLength;
-      }
-      if (
-        scratch.free.length > MAX_PES_POOL_SIZE ||
-        bytes > MAX_PES_POOL_BYTES
-      ) {
-        scratch.free.sort((a, b) => a.byteLength - b.byteLength);
-        let trim = 0;
-        while (
-          scratch.free.length - trim > MAX_PES_POOL_SIZE ||
-          bytes > MAX_PES_POOL_BYTES
-        ) {
-          bytes -= scratch.free[trim].byteLength;
-          trim++;
-        }
-        if (trim) {
-          scratch.free.splice(0, trim);
-        }
-      }
-      scratch.reusable = true;
-    } else {
-      scratch.reusable = false;
-    }
-  }
-
-  /**
    * Copies the views that can outlive the current pass (pending video sample,
    * overflowing AAC frame) off the pooled buffers before they are recycled.
    */
@@ -325,9 +270,9 @@ class TSDemuxer implements Demuxer {
     const textTrack = this._txtTrack as DemuxedUserdataTrack;
     const iframe = chunkMeta.iframe;
 
-    this.openPesScratch(this.videoPesScratch, videoTrack.samples.length === 0);
-    this.openPesScratch(this.audioPesScratch, audioTrack.samples.length === 0);
-    this.openPesScratch(this.id3PesScratch, id3Track.samples.length === 0);
+    this.videoPesPool.beginPass(videoTrack.samples.length === 0);
+    this.audioPesPool.beginPass(audioTrack.samples.length === 0);
+    this.id3PesPool.beginPass(id3Track.samples.length === 0);
 
     let videoPid = videoTrack.pid;
     let videoData = videoTrack.pesData;
@@ -393,7 +338,7 @@ class TSDemuxer implements Demuxer {
               if (
                 videoData &&
                 !videoIntegrityChecker?.isCorrupted &&
-                (pes = parsePES(videoData, this.logger, this.videoPesScratch))
+                (pes = parsePES(videoData, this.logger, this.videoPesPool))
               ) {
                 this.readyVideoParser(videoTrack.segmentCodec);
                 if (this.videoParser !== null) {
@@ -423,7 +368,7 @@ class TSDemuxer implements Demuxer {
             if (stt) {
               if (
                 audioData &&
-                (pes = parsePES(audioData, this.logger, this.audioPesScratch))
+                (pes = parsePES(audioData, this.logger, this.audioPesPool))
               ) {
                 switch (audioTrack.segmentCodec) {
                   case 'aac':
@@ -453,7 +398,7 @@ class TSDemuxer implements Demuxer {
             if (stt) {
               if (
                 id3Data &&
-                (pes = parsePES(id3Data, this.logger, this.id3PesScratch))
+                (pes = parsePES(id3Data, this.logger, this.id3PesPool))
               ) {
                 this.parseID3PES(id3Track, pes);
               }
@@ -472,7 +417,7 @@ class TSDemuxer implements Demuxer {
             if (stt) {
               if (
                 klvData &&
-                (pes = parsePES(klvData, this.logger, this.id3PesScratch))
+                (pes = parsePES(klvData, this.logger, this.id3PesPool))
               ) {
                 this.parseKlvPES(id3Track, pes);
               }
@@ -621,9 +566,9 @@ class TSDemuxer implements Demuxer {
   ) {
     const { audioTrack, videoTrack, id3Track, textTrack } = demuxResult;
     // Same gate as demux(); LL-HLS parts parse most of their PES here.
-    this.openPesScratch(this.videoPesScratch, videoTrack.samples.length === 0);
-    this.openPesScratch(this.audioPesScratch, audioTrack.samples.length === 0);
-    this.openPesScratch(this.id3PesScratch, id3Track.samples.length === 0);
+    this.videoPesPool.beginPass(videoTrack.samples.length === 0);
+    this.audioPesPool.beginPass(audioTrack.samples.length === 0);
+    this.id3PesPool.beginPass(id3Track.samples.length === 0);
     const videoData = videoTrack.pesData;
     const audioData = audioTrack.pesData;
     const id3Data = id3Track.pesData;
@@ -633,7 +578,7 @@ class TSDemuxer implements Demuxer {
     if (
       videoData &&
       !videoIntegrityChecker?.isCorrupted &&
-      (pes = parsePES(videoData, this.logger, this.videoPesScratch))
+      (pes = parsePES(videoData, this.logger, this.videoPesPool))
     ) {
       this.readyVideoParser(videoTrack.segmentCodec);
       if (this.videoParser !== null) {
@@ -653,7 +598,7 @@ class TSDemuxer implements Demuxer {
 
     if (
       audioData &&
-      (pes = parsePES(audioData, this.logger, this.audioPesScratch))
+      (pes = parsePES(audioData, this.logger, this.audioPesPool))
     ) {
       switch (audioTrack.segmentCodec) {
         case 'aac':
@@ -680,7 +625,7 @@ class TSDemuxer implements Demuxer {
       audioTrack.pesData = audioData;
     }
 
-    if (id3Data && (pes = parsePES(id3Data, this.logger, this.id3PesScratch))) {
+    if (id3Data && (pes = parsePES(id3Data, this.logger, this.id3PesPool))) {
       this.parseID3PES(id3Track, pes);
       id3Track.pesData = null;
     } else {
@@ -1235,7 +1180,7 @@ function logEncryptedSamplesFoundInUnencryptedStream(
 function parsePES(
   stream: ElementaryStreamData,
   logger: ILogger,
-  scratch?: PesScratch,
+  pool?: PesBufferPool,
 ): PES | null {
   let i = 0;
   let frag: Uint8Array;
@@ -1308,26 +1253,8 @@ function parsePES(
     stream.size -= payloadStartOffset;
     // reassemble PES packet, reusing the smallest pooled buffer that fits
     let pesData: Uint8Array;
-    if (scratch?.reusable) {
-      const free = scratch.free;
-      let best = -1;
-      for (let k = 0; k < free.length; k++) {
-        if (
-          free[k].byteLength >= stream.size &&
-          (best === -1 || free[k].byteLength < free[best].byteLength)
-        ) {
-          best = k;
-        }
-      }
-      if (best !== -1) {
-        const buf = free[best];
-        free.splice(best, 1);
-        scratch.busy.push(buf);
-        pesData = buf.subarray(0, stream.size);
-      } else {
-        pesData = new Uint8Array(stream.size);
-        scratch.busy.push(pesData);
-      }
+    if (pool?.canReuse) {
+      pesData = pool.acquire(stream.size);
     } else {
       pesData = new Uint8Array(stream.size);
     }

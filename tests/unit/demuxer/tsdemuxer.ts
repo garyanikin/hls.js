@@ -2,7 +2,6 @@ import { expect } from 'chai';
 import TSDemuxer from '../../../src/demux/tsdemuxer';
 import { ChunkMetadata } from '../../../src/types/transmuxer';
 import type { HlsConfig } from '../../../src/config';
-import type { PesScratch } from '../../../src/demux/tsdemuxer';
 import type { DemuxerResult, VideoSample } from '../../../src/types/demuxer';
 
 // Real NAL units / ADTS frame extracted from a live MPEG-TS stream, so the
@@ -435,9 +434,14 @@ function makeDemuxer(
   );
   if (!usePool) {
     // Baseline: never recycle, allocate a fresh buffer per PES.
-    (demuxer as any).openPesScratch = function (scratch: PesScratch) {
-      scratch.reusable = false;
+    const noPool = {
+      canReuse: false,
+      acquire: (size: number) => new Uint8Array(size),
+      beginPass() {},
     };
+    (demuxer as any).videoPesPool = noPool;
+    (demuxer as any).audioPesPool = noPool;
+    (demuxer as any).id3PesPool = noPool;
   }
   return demuxer;
 }
@@ -496,14 +500,14 @@ function snapshot(result: DemuxerResult): any {
 
 function poolArrayBuffers(demuxer: any): ArrayBufferLike[] {
   const buffers: ArrayBufferLike[] = [];
-  const keys = ['videoPesScratch', 'audioPesScratch', 'id3PesScratch'];
+  const keys = ['videoPesPool', 'audioPesPool', 'id3PesPool'];
   for (let k = 0; k < keys.length; k++) {
-    const scratch = demuxer[keys[k]] as PesScratch;
-    for (let i = 0; i < scratch.free.length; i++) {
-      buffers.push(scratch.free[i].buffer);
+    const pool = demuxer[keys[k]] as any;
+    for (let i = 0; i < pool.free.length; i++) {
+      buffers.push(pool.free[i].buffer);
     }
-    for (let i = 0; i < scratch.busy.length; i++) {
-      buffers.push(scratch.busy[i].buffer);
+    for (let i = 0; i < pool.busy.length; i++) {
+      buffers.push(pool.busy[i].buffer);
     }
   }
   return buffers;
