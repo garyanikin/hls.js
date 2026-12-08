@@ -66,6 +66,14 @@ describe('PesBufferPool', function () {
     expect(bytes).to.be.at.most(4 * 1024 * 1024);
   });
 
+  it('poison mode fills recycled buffers with 0xFF', function () {
+    const pool = new PesBufferPool(true);
+    pool.beginPass(true);
+    const first = pool.acquire(4);
+    pool.beginPass(true);
+    expect(Array.from(first)).to.deep.equal([0xff, 0xff, 0xff, 0xff]);
+  });
+
   it('clear drops all references', function () {
     const pool = new PesBufferPool();
     pool.beginPass(true);

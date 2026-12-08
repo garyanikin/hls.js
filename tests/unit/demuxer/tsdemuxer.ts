@@ -1,4 +1,5 @@
 import { expect } from 'chai';
+import PesBufferPool from '../../../src/demux/pes-buffer-pool';
 import TSDemuxer from '../../../src/demux/tsdemuxer';
 import { ChunkMetadata } from '../../../src/types/transmuxer';
 import type { HlsConfig } from '../../../src/config';
@@ -396,6 +397,7 @@ function fakeSlice(fill: number, length: number): Uint8Array {
 function makeDemuxer(
   usePool = true,
   configOverrides: Partial<HlsConfig> = {},
+  poison = false,
 ): TSDemuxer {
   const observer = {
     trigger() {},
@@ -442,6 +444,12 @@ function makeDemuxer(
     (demuxer as any).videoPesPool = noPool;
     (demuxer as any).audioPesPool = noPool;
     (demuxer as any).id3PesPool = noPool;
+  } else if (poison) {
+    // Poisoned pools fill recycled buffers with 0xFF, so a missed detach
+    // fails loudly instead of passing on stale-but-correct bytes.
+    (demuxer as any).videoPesPool = new PesBufferPool(true);
+    (demuxer as any).audioPesPool = new PesBufferPool(true);
+    (demuxer as any).id3PesPool = new PesBufferPool(true);
   }
   return demuxer;
 }
@@ -785,7 +793,7 @@ describe('TSDemuxer PES scratch pool', function () {
       const scenario = scenarios[i];
       it(`matches baseline output for ${scenario.name}`, function () {
         const chunks = scenario.build();
-        const pooled = demuxAndFlush(makeDemuxer(true), chunks);
+        const pooled = demuxAndFlush(makeDemuxer(true, {}, true), chunks);
         const baseline = demuxAndFlush(makeDemuxer(false), chunks);
         // Guard against both sides degenerating to empty output.
         expect(pooled.videoTrack.samples.length).to.equal(
@@ -811,7 +819,7 @@ describe('TSDemuxer PES scratch pool', function () {
       for (let seed = 1; seed <= 60; seed++) {
         const base = bases[seed % bases.length];
         const mutated = mutate(base, seed);
-        const pooled = demuxAndFlush(makeDemuxer(true), [mutated]);
+        const pooled = demuxAndFlush(makeDemuxer(true, {}, true), [mutated]);
         const baseline = demuxAndFlush(makeDemuxer(false), [mutated]);
         expect(
           snapshot(pooled),
@@ -825,7 +833,7 @@ describe('TSDemuxer PES scratch pool', function () {
       // survive the recycle at the top of extractRemainingSamples, which
       // parses the trailing PES into a recycled buffer before the pass end.
       const chunk1 = scenarioSplitNal()[0];
-      const pooled = demuxDirect(makeDemuxer(true), chunk1);
+      const pooled = demuxDirect(makeDemuxer(true, {}, true), chunk1);
       const baseline = demuxDirect(makeDemuxer(false), chunk1);
       expect(pooled.videoTrack.samples.length).to.equal(1);
       expect(snapshot(pooled)).to.deep.equal(snapshot(baseline));
@@ -834,7 +842,7 @@ describe('TSDemuxer PES scratch pool', function () {
 
   describe('retained-view sites', function () {
     it('detaches the pending video sample between parts', function () {
-      const demuxer = makeDemuxer(true);
+      const demuxer = makeDemuxer(true, {}, true);
       // Two complete video PES packets in one part: the second one's PUSI
       // triggers the inline parse of the first, which stays pending because
       // the demux loop parses with endOfSegment=false.
@@ -898,7 +906,7 @@ describe('TSDemuxer PES scratch pool', function () {
     });
 
     it('detaches the overflowing AAC frame', function () {
-      const demuxer = makeDemuxer(true);
+      const demuxer = makeDemuxer(true, {}, true);
       const split = 100;
       // The second PES triggers the inline parse of the first; the split
       // frame opens the overflow, which the detach copies at pass end.
@@ -969,7 +977,7 @@ describe('TSDemuxer PES scratch pool', function () {
     });
 
     it('keeps avc sps/pps stable across buffer recycling', function () {
-      const demuxer = makeDemuxer(true);
+      const demuxer = makeDemuxer(true, {}, true);
       const chunk1 = concat(
         pat(0),
         pmt(0),
@@ -1008,7 +1016,7 @@ describe('TSDemuxer PES scratch pool', function () {
     });
 
     it('keeps hevc vps stable and preserves initVPS identity', function () {
-      const demuxer = makeDemuxer(true);
+      const demuxer = makeDemuxer(true, {}, true);
       // Two PES packets: the second triggers the inline parse of the first,
       // which stays pending (endOfSegment=false), so the initVPS identity
       // that SPS change-detection relies on is live after the demux call.
@@ -1080,7 +1088,7 @@ describe('TSDemuxer PES scratch pool', function () {
     });
 
     it('copies SEI payloads into samples', function () {
-      const demuxer = makeDemuxer(true);
+      const demuxer = makeDemuxer(true, {}, true);
       const chunk1 = concat(
         pat(0),
         pmt(0),
@@ -1117,7 +1125,7 @@ describe('TSDemuxer PES scratch pool', function () {
     });
 
     it('detaches id3 metadata samples from the pooled buffers', function () {
-      const demuxer = makeDemuxer(true);
+      const demuxer = makeDemuxer(true, {}, true);
       const chunk = (cc: number, fill: number) =>
         concat(
           pat(cc),
@@ -1147,7 +1155,7 @@ describe('TSDemuxer PES scratch pool', function () {
     });
 
     it('detaches klv metadata samples from the pooled buffers', function () {
-      const demuxer = makeDemuxer(true, { enableEmsgKLVMetadata: true });
+      const demuxer = makeDemuxer(true, { enableEmsgKLVMetadata: true }, true);
       // Two KLV PES per chunk: the first parses at the second's PUSI. The
       // trailing PES is dropped by the demuxer (upstream #8038 — trailing
       // KLV is never parsed at flush), so only one sample lands per pass.

@@ -20,6 +20,13 @@ export default class PesBufferPool {
   private free: Uint8Array[] = [];
   private busy: Uint8Array[] = [];
   private reusable: boolean = false;
+  // Test-only: fill recycled buffers with 0xFF so any read that outlived the
+  // recycle fails loudly instead of passing on stale-but-correct bytes.
+  private readonly poisonRecycled: boolean;
+
+  constructor(poisonRecycled: boolean = false) {
+    this.poisonRecycled = poisonRecycled;
+  }
 
   /**
    * Opens the pool for reuse at the start of a pass, or shuts it down while
@@ -30,6 +37,11 @@ export default class PesBufferPool {
     if (!canRecycle) {
       this.reusable = false;
       return;
+    }
+    if (this.poisonRecycled) {
+      for (let i = 0; i < this.busy.length; i++) {
+        this.busy[i].fill(0xff);
+      }
     }
     for (let i = 0; i < this.busy.length; i++) {
       this.free.push(this.busy[i]);
