@@ -447,13 +447,11 @@ export function makeDemuxer(
     };
     (demuxer as any).videoPesPool = noPool;
     (demuxer as any).audioPesPool = noPool;
-    (demuxer as any).id3PesPool = noPool;
   } else if (poison) {
     // Poisoned pools fill recycled buffers with 0xFF, so a missed detach
     // fails loudly instead of passing on stale-but-correct bytes.
     (demuxer as any).videoPesPool = new PesBufferPool(true);
     (demuxer as any).audioPesPool = new PesBufferPool(true);
-    (demuxer as any).id3PesPool = new PesBufferPool(true);
   }
   return demuxer;
 }

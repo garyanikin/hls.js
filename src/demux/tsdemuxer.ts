@@ -77,7 +77,6 @@ class TSDemuxer implements Demuxer {
   private remainderData: Uint8Array | null = null;
   private videoPesPool: PesBufferPool = new PesBufferPool();
   private audioPesPool: PesBufferPool = new PesBufferPool();
-  private id3PesPool: PesBufferPool = new PesBufferPool();
   private videoParser: BaseVideoParser | null;
   private videoIntegrityChecker: PacketsIntegrityChecker | null = null;
 
@@ -212,7 +211,6 @@ class TSDemuxer implements Demuxer {
     // buffers, which keeps them alive until the samples are released.
     this.videoPesPool.clear();
     this.audioPesPool.clear();
-    this.id3PesPool.clear();
     this.audioCodec = audioCodec;
     this.videoCodec = videoCodec;
 
@@ -244,7 +242,6 @@ class TSDemuxer implements Demuxer {
     // Same note as resetInitSegment: only the pools' references are dropped.
     this.videoPesPool.clear();
     this.audioPesPool.clear();
-    this.id3PesPool.clear();
   }
 
   /**
@@ -280,7 +277,6 @@ class TSDemuxer implements Demuxer {
 
     this.videoPesPool.beginPass(videoTrack.samples.length === 0);
     this.audioPesPool.beginPass(audioTrack.samples.length === 0);
-    this.id3PesPool.beginPass(id3Track.samples.length === 0);
 
     let videoPid = videoTrack.pid;
     let videoData = videoTrack.pesData;
@@ -404,10 +400,7 @@ class TSDemuxer implements Demuxer {
               break;
             }
             if (stt) {
-              if (
-                id3Data &&
-                (pes = parsePES(id3Data, this.logger, this.id3PesPool))
-              ) {
+              if (id3Data && (pes = parsePES(id3Data, this.logger))) {
                 this.parseID3PES(id3Track, pes);
               }
 
@@ -423,10 +416,7 @@ class TSDemuxer implements Demuxer {
               break;
             }
             if (stt) {
-              if (
-                klvData &&
-                (pes = parsePES(klvData, this.logger, this.id3PesPool))
-              ) {
+              if (klvData && (pes = parsePES(klvData, this.logger))) {
                 this.parseKlvPES(id3Track, pes);
               }
 
@@ -576,7 +566,6 @@ class TSDemuxer implements Demuxer {
     // Same gate as demux(); LL-HLS parts parse most of their PES here.
     this.videoPesPool.beginPass(videoTrack.samples.length === 0);
     this.audioPesPool.beginPass(audioTrack.samples.length === 0);
-    this.id3PesPool.beginPass(id3Track.samples.length === 0);
     const videoData = videoTrack.pesData;
     const audioData = audioTrack.pesData;
     const id3Data = id3Track.pesData;
@@ -633,7 +622,7 @@ class TSDemuxer implements Demuxer {
       audioTrack.pesData = audioData;
     }
 
-    if (id3Data && (pes = parsePES(id3Data, this.logger, this.id3PesPool))) {
+    if (id3Data && (pes = parsePES(id3Data, this.logger))) {
       this.parseID3PES(id3Track, pes);
       id3Track.pesData = null;
     } else {
@@ -709,7 +698,6 @@ class TSDemuxer implements Demuxer {
     this.config = this.logger = this.observer = null;
     this.videoPesPool.clear();
     this.audioPesPool.clear();
-    this.id3PesPool.clear();
     this.aacOverFlow =
       this.videoParser =
       this.remainderData =
@@ -874,10 +862,9 @@ class TSDemuxer implements Demuxer {
       this.logger.warn('[tsdemuxer]: ID3 PES unknown PTS');
       return;
     }
+    // Metadata PES payloads are plain allocations (no pool), so the sample
+    // owns its bytes and may be retained by FRAG_PARSING_METADATA listeners.
     const id3Sample = Object.assign({}, pes as Required<PES>, {
-      // Samples leave the demuxer through FRAG_PARSING_METADATA, so they
-      // must not alias a pooled buffer: copy to restore per-PES ownership.
-      data: pes.data.slice(),
       type: this._videoTrack ? MetadataSchema.emsg : MetadataSchema.audioId3,
       duration: Number.POSITIVE_INFINITY,
     });
@@ -951,9 +938,9 @@ class TSDemuxer implements Demuxer {
       const klvPacket = klvData.subarray(klvStart, klvEnd);
 
       const klvSample = {
-        // Copy, as with parseID3PES: KLV samples leave the demuxer through
-        // FRAG_PARSING_METADATA and must not alias a pooled buffer.
-        data: klvPacket.slice(),
+        // The KLV PES payload is a plain allocation (no pool), so this
+        // subarray view is safe for FRAG_PARSING_METADATA listeners to keep.
+        data: klvPacket,
         len: klvPacket.byteLength,
         pts: pts,
         dts: pes.dts ?? pts,

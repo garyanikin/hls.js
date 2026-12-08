@@ -45,7 +45,7 @@ import type { DemuxerResult } from '../../../src/types/demuxer';
 
 function poolArrayBuffers(demuxer: any): ArrayBufferLike[] {
   const buffers: ArrayBufferLike[] = [];
-  const keys = ['videoPesPool', 'audioPesPool', 'id3PesPool'];
+  const keys = ['videoPesPool', 'audioPesPool'];
   for (let k = 0; k < keys.length; k++) {
     const pool = demuxer[keys[k]] as any;
     for (let i = 0; i < pool.free.length; i++) {
