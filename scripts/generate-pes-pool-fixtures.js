@@ -16,10 +16,8 @@
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
-const rollup = require('rollup');
-const alias = require('@rollup/plugin-alias');
 const prettier = require('prettier');
-const { buildRollupConfig, BUILD_TYPE, FORMAT } = require('../build-config');
+const { buildNodeBundle } = require('./pes-pool-node-bundle');
 
 async function main() {
   const checkout = path.resolve(process.argv[2] || '../hls.js-base');
@@ -33,39 +31,15 @@ async function main() {
     os.tmpdir(),
     `pes-pool-fixtures-${process.pid}.js`,
   );
-  const config = buildRollupConfig({
-    type: BUILD_TYPE.full,
-    format: FORMAT.umd,
-    minified: false,
-    sourcemap: false,
-    input: entryFile,
+  // buildNodeBundle redirects the demuxer sources the PR touches (tsdemuxer
+  // plus the audio and video parsers) to the target checkout. Everything
+  // else — including this entry and the scenario harness, which import
+  // pes-buffer-pool and the demuxer types from this checkout — stays here.
+  await buildNodeBundle({
+    entryFile,
     outputFile: bundleFile,
+    demuxSrcDir: demuxSrc,
   });
-  // Redirect the demuxer sources the PR touches (tsdemuxer plus the audio and
-  // video parsers) to the target checkout. Everything else — including this
-  // entry and the scenario harness, which import pes-buffer-pool and the
-  // demuxer types from this checkout — stays here.
-  config.plugins.unshift(
-    alias({
-      entries: [
-        {
-          find: /^.*\/src\/demux\/tsdemuxer$/,
-          replacement: path.join(demuxSrc, 'tsdemuxer.ts'),
-        },
-        {
-          find: /^.*\/src\/demux\/audio\//,
-          replacement: `${path.join(demuxSrc, 'audio')}/`,
-        },
-        {
-          find: /^.*\/src\/demux\/video\//,
-          replacement: `${path.join(demuxSrc, 'video')}/`,
-        },
-      ],
-    }),
-  );
-
-  const bundle = await rollup.rollup(config);
-  await bundle.write(config.output);
   const { generateFixtures } = require(bundleFile);
   const fixtures = generateFixtures();
 
@@ -89,9 +63,12 @@ async function main() {
     null,
     2,
   )};\n\nexport default fixtures;\n`;
-  const formatted = await prettier.format(header + body, {
+  const options = {
+    ...(await prettier.resolveConfig(outFile)),
+    filepath: outFile,
     parser: 'typescript',
-  });
+  };
+  const formatted = await prettier.format(header + body, options);
   fs.writeFileSync(outFile, formatted);
   fs.unlinkSync(bundleFile);
   console.log(
