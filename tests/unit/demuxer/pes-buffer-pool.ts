@@ -51,19 +51,56 @@ describe('PesBufferPool', function () {
     expect(freeOf(pool).length).to.be.at.most(128);
   });
 
-  it('caps the pool at the byte budget even below the count cap', function () {
+  it('never tracks more than the byte budget across free and busy buffers', function () {
     const pool = new PesBufferPool();
     pool.beginPass(true);
-    // 40 buffers of ~150 KB: ~5.8 MB total, well under the count cap.
+    // 40 buffers of ~150 KB would total ~5.8 MB; the pool must stop
+    // tracking once 4 MB of busy buffers are held and hand out plain
+    // allocations for the rest.
     for (let i = 0; i < 40; i++) {
-      pool.acquire(150000);
+      expect(pool.acquire(150000).byteLength).to.equal(150000);
     }
-    pool.beginPass(true);
     let bytes = 0;
-    for (let i = 0; i < freeOf(pool).length; i++) {
-      bytes += freeOf(pool)[i].byteLength;
+    for (let i = 0; i < busyOf(pool).length; i++) {
+      bytes += busyOf(pool)[i].byteLength;
     }
     expect(bytes).to.be.at.most(4 * 1024 * 1024);
+    expect(busyOf(pool).length).to.be.lessThan(40);
+  });
+
+  it('evicts small free buffers to admit a larger request', function () {
+    const pool = new PesBufferPool();
+    pool.beginPass(true);
+    // 128 x 32 KB fills the count cap and the byte budget exactly.
+    for (let i = 0; i < 128; i++) {
+      pool.acquire(32 * 1024);
+    }
+    pool.beginPass(true); // all back on the free list
+    const big = pool.acquire(1024 * 1024);
+    expect(big.byteLength).to.equal(1024 * 1024);
+    // The big buffer is tracked: it returns to the free list next pass, and
+    // enough small buffers were evicted to keep the pool within both caps.
+    pool.beginPass(true);
+    let hasBig = false;
+    let bytes = 0;
+    for (let i = 0; i < freeOf(pool).length; i++) {
+      const buf = freeOf(pool)[i];
+      hasBig = hasBig || buf.byteLength >= 1024 * 1024;
+      bytes += buf.byteLength;
+    }
+    expect(hasBig).to.equal(true);
+    expect(freeOf(pool).length).to.be.at.most(128);
+    expect(bytes).to.be.at.most(4 * 1024 * 1024);
+  });
+
+  it('returns a plain untracked buffer when the request cannot fit', function () {
+    const pool = new PesBufferPool();
+    pool.beginPass(true);
+    const big = pool.acquire(4 * 1024 * 1024 + 1);
+    expect(big.byteLength).to.equal(4 * 1024 * 1024 + 1);
+    pool.beginPass(true);
+    expect(freeOf(pool).length).to.equal(0);
+    expect(busyOf(pool).length).to.equal(0);
   });
 
   it('poison mode fills recycled buffers with 0xFF', function () {

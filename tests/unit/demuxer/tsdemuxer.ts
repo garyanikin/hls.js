@@ -40,9 +40,8 @@ import {
   SPS,
   videoTrack,
 } from './tsdemuxer-scenarios';
-import TSDemuxer from '../../../src/demux/tsdemuxer';
 import { ChunkMetadata } from '../../../src/types/transmuxer';
-import type { DemuxerResult, VideoSample } from '../../../src/types/demuxer';
+import type { DemuxerResult } from '../../../src/types/demuxer';
 
 function poolArrayBuffers(demuxer: any): ArrayBufferLike[] {
   const buffers: ArrayBufferLike[] = [];
@@ -57,6 +56,15 @@ function poolArrayBuffers(demuxer: any): ArrayBufferLike[] {
     }
   }
   return buffers;
+}
+
+function sumPoolBytes(demuxer: any): number {
+  const buffers = poolArrayBuffers(demuxer);
+  let bytes = 0;
+  for (let i = 0; i < buffers.length; i++) {
+    bytes += buffers[i].byteLength;
+  }
+  return bytes;
 }
 
 function expectNotAliasingPool(buf: Uint8Array, demuxer: any, what: string) {
@@ -520,10 +528,11 @@ describe('TSDemuxer PES scratch pool', function () {
       expect(poolArrayBuffers(demuxer).length).to.be.at.most(128);
     });
 
-    it('caps the pool at the byte budget even below the count cap', function () {
+    it('never holds more than the byte budget, even mid-pass', function () {
       const demuxer = makeDemuxer(true);
-      // 40 video PES packets of ~150 KB: ~5.8 MB total, but only 40 buffers
-      // — well under the count cap. The 4 MB byte budget must still trim.
+      // 40 video PES packets of ~150 KB would total ~5.8 MB; the pool must
+      // never track more than 4 MB (free plus busy), so the overflow PES
+      // buffers become plain untracked allocations while all frames parse.
       const pesList: Uint8Array[] = [];
       for (let i = 0; i < 40; i++) {
         pesList.push(
@@ -547,20 +556,18 @@ describe('TSDemuxer PES scratch pool', function () {
       // 38 pushed inline; the 39th stays pending and the flush pushes it
       // together with the trailing PES.
       expect(result.videoTrack.samples.length).to.equal(38);
-      // The remuxer consumes the samples; the flush then recycles the
-      // buffers (~5.8 MB) and the byte budget must trim them to 4 MB.
+      const midPassBytes = sumPoolBytes(demuxer);
+      expect(midPassBytes).to.be.at.most(4 * 1024 * 1024);
+      expect(midPassBytes).to.be.greaterThan(0);
+      // The remuxer consumes the samples; the flush recycles the tracked
+      // buffers and the bound must keep holding on the free list too.
       result.videoTrack.samples = [];
       const flushed = demuxer.flush(
         0,
         new ChunkMetadata(0, 1, 1, 0, -1, false),
       ) as DemuxerResult;
       expect(flushed.videoTrack.samples.length).to.equal(2);
-      const buffers = poolArrayBuffers(demuxer);
-      let bytes = 0;
-      for (let i = 0; i < buffers.length; i++) {
-        bytes += buffers[i].byteLength;
-      }
-      expect(bytes).to.be.at.most(4 * 1024 * 1024);
+      expect(sumPoolBytes(demuxer)).to.be.at.most(4 * 1024 * 1024);
     });
 
     it('does not recycle buffers while samples still reference them', function () {
@@ -600,6 +607,40 @@ describe('TSDemuxer PES scratch pool', function () {
         Array.from(videoTrack(demuxer).samples[0].units[0].data),
       ).to.deep.equal(before);
       expect(poolArrayBuffers(demuxer).length).to.equal(pooledBuffers);
+    });
+
+    it('clears the pools on resetInitSegment, resetContiguity, and destroy', function () {
+      // Simulates the remuxer consuming samples: only then does the recycle
+      // gate open for the next pass.
+      const clearSamples = () => {
+        videoTrack(demuxer).samples = [];
+        (demuxer as any)._audioTrack.samples = [];
+      };
+      const demuxer = makeDemuxer(true);
+      demuxAndFlush(demuxer, [scenarioSingle()]);
+      expect(poolArrayBuffers(demuxer).length).to.be.greaterThan(0);
+      clearSamples();
+
+      demuxer.resetInitSegment(
+        undefined,
+        'mp4a.40.2',
+        'avc1.42c01f',
+        0,
+        null,
+        new ChunkMetadata(0, 0, 0, 0, -1, false),
+      );
+      expect(poolArrayBuffers(demuxer).length).to.equal(0);
+
+      demuxAndFlush(demuxer, [scenarioSingle()]);
+      expect(poolArrayBuffers(demuxer).length).to.be.greaterThan(0);
+      clearSamples();
+      demuxer.resetContiguity();
+      expect(poolArrayBuffers(demuxer).length).to.equal(0);
+
+      demuxAndFlush(demuxer, [scenarioSingle()]);
+      expect(poolArrayBuffers(demuxer).length).to.be.greaterThan(0);
+      demuxer.destroy();
+      expect(poolArrayBuffers(demuxer).length).to.equal(0);
     });
   });
 });

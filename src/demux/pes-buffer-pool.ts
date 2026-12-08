@@ -13,12 +13,16 @@
 // well under this.
 const MAX_PES_POOL_SIZE = 128;
 // Byte cap on top: huge PES payloads (e.g. 4K) could otherwise keep
-// hundreds of megabytes pooled.
+// hundreds of megabytes pooled. The cap covers free plus busy buffers and is
+// enforced on every tracked allocation, not just at the next pass: a paused
+// player whose samples pin a whole pass of buffers stays within budget.
 const MAX_PES_POOL_BYTES = 4 * 1024 * 1024;
 
 export default class PesBufferPool {
   private free: Uint8Array[] = [];
   private busy: Uint8Array[] = [];
+  private freeBytes: number = 0;
+  private busyBytes: number = 0;
   private reusable: boolean = false;
   // Test-only: fill recycled buffers with 0xFF so any read that outlived the
   // recycle fails loudly instead of passing on stale-but-correct bytes.
@@ -46,28 +50,13 @@ export default class PesBufferPool {
     for (let i = 0; i < this.busy.length; i++) {
       this.free.push(this.busy[i]);
     }
+    this.freeBytes += this.busyBytes;
+    this.busyBytes = 0;
     this.busy = [];
-    // Both caps apply at any pool size: the byte budget must hold even when
-    // the count cap has not been hit (e.g. a few multi-megabyte 4K PES
-    // buffers).
-    let bytes = 0;
-    for (let i = 0; i < this.free.length; i++) {
-      bytes += this.free[i].byteLength;
-    }
-    if (this.free.length > MAX_PES_POOL_SIZE || bytes > MAX_PES_POOL_BYTES) {
-      this.free.sort((a, b) => a.byteLength - b.byteLength);
-      let trim = 0;
-      while (
-        this.free.length - trim > MAX_PES_POOL_SIZE ||
-        bytes > MAX_PES_POOL_BYTES
-      ) {
-        bytes -= this.free[trim].byteLength;
-        trim++;
-      }
-      if (trim) {
-        this.free.splice(0, trim);
-      }
-    }
+    // The byte budget already held across free plus busy, so this only
+    // fires when the free list grew for some other reason; keep it as a
+    // defensive invariant.
+    this.trimFree(MAX_PES_POOL_BYTES, MAX_PES_POOL_SIZE);
     this.reusable = true;
   }
 
@@ -76,10 +65,17 @@ export default class PesBufferPool {
   }
 
   /**
-   * Hands out the smallest pooled buffer that fits `size`, allocating a new
-   * one on a miss.
+   * Hands out the smallest pooled buffer that fits `size`. On a miss the new
+   * buffer is tracked (and so recyclable) only when the pool can admit it
+   * within the byte budget across free plus busy and the count cap. Small
+   * free buffers are evicted to make room; a request that still cannot fit
+   * gets a plain untracked allocation, which works identically but is never
+   * reused.
    */
   public acquire(size: number): Uint8Array {
+    if (!this.reusable) {
+      return new Uint8Array(size);
+    }
     const free = this.free;
     let best = -1;
     for (let k = 0; k < free.length; k++) {
@@ -93,12 +89,45 @@ export default class PesBufferPool {
     if (best !== -1) {
       const buf = free[best];
       free.splice(best, 1);
+      this.freeBytes -= buf.byteLength;
       this.busy.push(buf);
+      this.busyBytes += buf.byteLength;
       return buf.subarray(0, size);
     }
-    const buf = new Uint8Array(size);
-    this.busy.push(buf);
-    return buf;
+    const budgetLeft = MAX_PES_POOL_BYTES - this.busyBytes;
+    const countLeft = MAX_PES_POOL_SIZE - 1 - this.busy.length;
+    if (size <= budgetLeft && countLeft >= 0) {
+      this.trimFree(budgetLeft - size, countLeft);
+      const buf = new Uint8Array(size);
+      this.busy.push(buf);
+      this.busyBytes += size;
+      return buf;
+    }
+    return new Uint8Array(size);
+  }
+
+  /**
+   * Evicts the smallest free buffers until the free list holds at most
+   * `maxBytes` across at most `maxCount` buffers. Smallest-first: buffers too
+   * small for current requests are the least likely to fit future PES
+   * payloads and the cheapest to reallocate, while keeping the largest free
+   * buffers preserves reuse of big PES payloads (I-frames).
+   */
+  private trimFree(maxBytes: number, maxCount: number): void {
+    if (this.freeBytes <= maxBytes && this.free.length <= maxCount) {
+      return;
+    }
+    this.free.sort((a, b) => a.byteLength - b.byteLength);
+    let bytes = this.freeBytes;
+    let trim = 0;
+    while (this.free.length - trim > maxCount || bytes > maxBytes) {
+      bytes -= this.free[trim].byteLength;
+      trim++;
+    }
+    if (trim) {
+      this.free.splice(0, trim);
+      this.freeBytes = bytes;
+    }
   }
 
   /**
@@ -108,6 +137,8 @@ export default class PesBufferPool {
   public clear(): void {
     this.free = [];
     this.busy = [];
+    this.freeBytes = 0;
+    this.busyBytes = 0;
     this.reusable = false;
   }
 }

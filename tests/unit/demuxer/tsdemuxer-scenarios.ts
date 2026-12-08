@@ -406,6 +406,7 @@ export function makeDemuxer(
     on() {},
     off() {},
     emit() {},
+    removeAllListeners() {},
   };
   const config = {
     handleMpegTsVideoIntegrityErrors: 'ignore',
@@ -442,6 +443,7 @@ export function makeDemuxer(
       canReuse: false,
       acquire: (size: number) => new Uint8Array(size),
       beginPass() {},
+      clear() {},
     };
     (demuxer as any).videoPesPool = noPool;
     (demuxer as any).audioPesPool = noPool;

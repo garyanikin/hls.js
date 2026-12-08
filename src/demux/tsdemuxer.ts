@@ -208,6 +208,11 @@ class TSDemuxer implements Demuxer {
     this.videoParser = null;
     this.aacOverFlow = null;
     this.remainderData = null;
+    // Dropping the pools' references only — samples may still view into the
+    // buffers, which keeps them alive until the samples are released.
+    this.videoPesPool.clear();
+    this.audioPesPool.clear();
+    this.id3PesPool.clear();
     this.audioCodec = audioCodec;
     this.videoCodec = videoCodec;
 
@@ -236,6 +241,10 @@ class TSDemuxer implements Demuxer {
     }
     this.aacOverFlow = null;
     this.remainderData = null;
+    // Same note as resetInitSegment: only the pools' references are dropped.
+    this.videoPesPool.clear();
+    this.audioPesPool.clear();
+    this.id3PesPool.clear();
   }
 
   /**
@@ -698,6 +707,9 @@ class TSDemuxer implements Demuxer {
     }
     // @ts-ignore
     this.config = this.logger = this.observer = null;
+    this.videoPesPool.clear();
+    this.audioPesPool.clear();
+    this.id3PesPool.clear();
     this.aacOverFlow =
       this.videoParser =
       this.remainderData =
